@@ -14,6 +14,7 @@ import (
 const (
 	FormatV1 = 1
 	FormatV2 = 2
+	FormatV3 = 3
 
 	DefaultGraceDays = 14
 
@@ -169,7 +170,7 @@ var entryPattern = func(s string) bool {
 	return true
 }
 
-// BuildFeatures returns the Features for a v2 licence: the tier's modules,
+// BuildFeatures returns the Features for a v3 licence: the tier's modules,
 // the extra modules, then the settings. It validates every value.
 func BuildFeatures(tier string, o Options) ([]string, error) {
 	out := append([]string{}, FeaturesForTier(tier)...)
@@ -197,7 +198,7 @@ func BuildFeatures(tier string, o Options) ([]string, error) {
 			out = append(out, m)
 		}
 	}
-	out = append(out, fmt.Sprintf("%s:%d", settingFormat, FormatV2))
+	out = append(out, fmt.Sprintf("%s:%d", settingFormat, FormatV3))
 	if o.GraceDays < 0 || o.GraceDays > maxGraceDays {
 		return nil, fmt.Errorf("grace must be 0..%d days", maxGraceDays)
 	}

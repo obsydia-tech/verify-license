@@ -1,26 +1,21 @@
 // Package licensing is the single implementation of the Obsydia licence
-// format (ADR-004). The signed JSON is byte-compatible with every licence
-// issued since 2026: new information travels as namespaced entries in
-// Features, so binaries built before this package keep verifying licences
-// issued by it.
+// format and update tokens. Format v3 signs the exact payload bytes with a
+// hybrid ECDSA P-384 + ML-DSA-65 key; v1 and v2 licences (P-256) are rejected.
 package licensing
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
+	"bytes"
 	"crypto/sha256"
-	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"time"
 )
 
-// License is the signed part of a licence. Field order, names and tags must
-// never change: the signature covers json.Marshal of this struct.
+const FormatLicenceV3 = "obsydia-licence-v3"
+
+// License is the signed payload of a licence.
 type License struct {
 	TenantID       string   `json:"tenant_id"`
 	Tier           string   `json:"tier"`
@@ -32,11 +27,22 @@ type License struct {
 	BridgeEndpoint string   `json:"bridge_endpoint,omitempty"`
 }
 
-// SignedLicense is the licence file: the licence plus a 64-byte P-256
-// signature (R and S, 32 bytes each) over SHA-256 of the marshalled License.
+// File is the licence file as stored and sent: the payload bytes exactly as
+// signed, and both signatures. Embed it in a request struct to receive a
+// licence next to other fields.
+type File struct {
+	Format  string `json:"format"`
+	Alg     string `json:"alg"`
+	KID     string `json:"kid"`
+	Payload []byte `json:"payload"`
+	SigEC   []byte `json:"sig_ec"`
+	SigPQ   []byte `json:"sig_pq"`
+}
+
+// SignedLicense is a parsed licence: the decoded payload and its file.
 type SignedLicense struct {
 	License
-	Signature []byte `json:"signature"`
+	File File `json:"-"`
 }
 
 const (
@@ -47,120 +53,119 @@ const (
 var (
 	ErrInvalidSignature = errors.New("invalid signature")
 	ErrMalformed        = errors.New("malformed licence")
+	ErrLegacyFormat     = errors.New("licence format v1/v2 is no longer accepted; request a new licence")
+	ErrUnsupportedAlg   = errors.New("unsupported licence algorithm")
+	ErrUnknownKey       = errors.New("licence signed by an unknown key")
 )
 
 // Issue signs lic with key. IssuedAt is set to now.
-func Issue(key *ecdsa.PrivateKey, lic License, now time.Time) (*SignedLicense, error) {
+func Issue(key *PrivateKey, lic License, now time.Time) (*SignedLicense, error) {
 	lic.IssuedAt = now.Unix()
-	data, err := json.Marshal(lic)
+	payload, err := json.Marshal(lic)
 	if err != nil {
 		return nil, fmt.Errorf("marshal licence: %w", err)
 	}
-	hash := sha256.Sum256(data)
-	r, s, err := ecdsa.Sign(rand.Reader, key, hash[:])
+	sigEC, sigPQ, err := key.sign(domainLicence, payload)
 	if err != nil {
 		return nil, fmt.Errorf("sign licence: %w", err)
 	}
-	sig := make([]byte, 64)
-	rb, sb := r.Bytes(), s.Bytes()
-	copy(sig[32-len(rb):32], rb)
-	copy(sig[64-len(sb):64], sb)
-	return &SignedLicense{License: lic, Signature: sig}, nil
+	return &SignedLicense{License: lic, File: File{
+		Format: FormatLicenceV3, Alg: AlgHybrid, KID: key.pub.kid,
+		Payload: payload, SigEC: sigEC, SigPQ: sigPQ,
+	}}, nil
 }
 
-// VerifySignature checks the signature only. Expiry is a state, not an
-// error: use StateAt.
-func VerifySignature(pub *ecdsa.PublicKey, sl *SignedLicense) error {
-	if sl == nil || pub == nil {
-		return ErrMalformed
-	}
-	if len(sl.Signature) != 64 {
-		return fmt.Errorf("%w: signature length %d", ErrInvalidSignature, len(sl.Signature))
-	}
-	data, err := json.Marshal(sl.License)
-	if err != nil {
-		return fmt.Errorf("marshal licence: %w", err)
-	}
-	hash := sha256.Sum256(data)
-	r := new(big.Int).SetBytes(sl.Signature[:32])
-	s := new(big.Int).SetBytes(sl.Signature[32:])
-	if !ecdsa.Verify(pub, hash[:], r, s) {
-		return ErrInvalidSignature
-	}
-	return nil
+// Bytes is the licence file content.
+func (sl *SignedLicense) Bytes() ([]byte, error) {
+	return json.MarshalIndent(sl.File, "", "  ")
 }
 
-// Parse reads a licence file.
+// Digest identifies this exact licence (both signatures); the SaaS uses it to
+// detect a superseded licence.
+func (sl *SignedLicense) Digest() string {
+	h := sha256.New()
+	h.Write(sl.File.SigEC)
+	h.Write(sl.File.SigPQ)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Parse reads a licence file without verifying it.
 func Parse(data []byte) (*SignedLicense, error) {
-	var sl SignedLicense
-	if err := json.Unmarshal(data, &sl); err != nil {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
 	}
-	if sl.TenantID == "" || sl.Tier == "" || sl.ExpiresAt == 0 {
-		return nil, fmt.Errorf("%w: missing tenant, tier or expiry", ErrMalformed)
+	if _, ok := probe["signature"]; ok {
+		return nil, ErrLegacyFormat
 	}
-	return &sl, nil
+	var f File
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
+	}
+	return FromFile(f)
 }
 
-// Load parses, verifies the signature and returns the state at now. A bad
-// signature returns StateInvalid and an error.
-func Load(pub *ecdsa.PublicKey, data []byte, now time.Time) (*SignedLicense, State, error) {
+// FromFile decodes a received licence file without verifying it.
+func FromFile(f File) (*SignedLicense, error) {
+	if f.Format == "" {
+		return nil, ErrLegacyFormat
+	}
+	if f.Format != FormatLicenceV3 {
+		return nil, fmt.Errorf("%w: format %q", ErrMalformed, f.Format)
+	}
+	if f.Alg != AlgHybrid {
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedAlg, f.Alg)
+	}
+	if f.KID == "" || len(f.Payload) == 0 || len(f.SigEC) == 0 || len(f.SigPQ) == 0 {
+		return nil, fmt.Errorf("%w: missing kid, payload or signature", ErrMalformed)
+	}
+	dec := json.NewDecoder(bytes.NewReader(f.Payload))
+	dec.DisallowUnknownFields()
+	var lic License
+	if err := dec.Decode(&lic); err != nil {
+		return nil, fmt.Errorf("%w: payload: %v", ErrMalformed, err)
+	}
+	if lic.TenantID == "" || lic.Tier == "" || lic.ExpiresAt == 0 {
+		return nil, fmt.Errorf("%w: missing tenant, tier or expiry", ErrMalformed)
+	}
+	return &SignedLicense{License: lic, File: f}, nil
+}
+
+// VerifySignature checks both signatures with the key the licence names.
+// Expiry is a state, not an error: use StateAt.
+func VerifySignature(keys Keyring, sl *SignedLicense) error {
+	if sl == nil {
+		return ErrMalformed
+	}
+	pub := keys.find(sl.File.KID)
+	if pub == nil {
+		return ErrUnknownKey
+	}
+	return pub.verify(domainLicence, sl.File.Payload, sl.File.SigEC, sl.File.SigPQ)
+}
+
+// Load parses, verifies and returns the state at now. A bad or unverifiable
+// licence returns StateInvalid and an error.
+func Load(keys Keyring, data []byte, now time.Time) (*SignedLicense, State, error) {
 	sl, err := Parse(data)
 	if err != nil {
 		return nil, StateInvalid, err
 	}
-	if err := VerifySignature(pub, sl); err != nil {
+	return check(keys, sl, now)
+}
+
+// LoadFile is Load for a licence received as a File.
+func LoadFile(keys Keyring, f File, now time.Time) (*SignedLicense, State, error) {
+	sl, err := FromFile(f)
+	if err != nil {
+		return nil, StateInvalid, err
+	}
+	return check(keys, sl, now)
+}
+
+func check(keys Keyring, sl *SignedLicense, now time.Time) (*SignedLicense, State, error) {
+	if err := VerifySignature(keys, sl); err != nil {
 		return sl, StateInvalid, err
 	}
 	return sl, sl.StateAt(now), nil
-}
-
-// ---- keys ----
-
-func GenerateKey() (*ecdsa.PrivateKey, error) {
-	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-}
-
-func MarshalPrivateKey(key *ecdsa.PrivateKey) ([]byte, error) {
-	der, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return nil, err
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
-}
-
-func MarshalPublicKey(key *ecdsa.PublicKey) ([]byte, error) {
-	der, err := x509.MarshalPKIXPublicKey(key)
-	if err != nil {
-		return nil, err
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), nil
-}
-
-func ParsePrivateKey(pemData []byte) (*ecdsa.PrivateKey, error) {
-	block, _ := pem.Decode(pemData)
-	if block == nil {
-		return nil, errors.New("failed to decode PEM block")
-	}
-	key, err := x509.ParseECPrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse private key: %w", err)
-	}
-	return key, nil
-}
-
-func ParsePublicKey(pemData []byte) (*ecdsa.PublicKey, error) {
-	block, _ := pem.Decode(pemData)
-	if block == nil {
-		return nil, errors.New("failed to decode PEM block")
-	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	key, ok := pub.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, errors.New("not an ECDSA public key")
-	}
-	return key, nil
 }

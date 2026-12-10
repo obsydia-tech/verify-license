@@ -1,11 +1,10 @@
 package main
 
 import (
-	"crypto/ecdsa"
 	"crypto/sha256"
-	"crypto/x509"
 	_ "embed"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -31,7 +30,7 @@ func main() {
 
 func run(args []string) int {
 	fl := flag.NewFlagSet("verify-license", flag.ContinueOnError)
-	pubPath := fl.String("pubkey", "", "public key (PEM) to verify against instead of the embedded Obsydia key")
+	pubPath := fl.String("pubkey", "", "public key (two PEM blocks, P-384 and ML-DSA-65) to verify against instead of the embedded Obsydia key")
 	at := fl.String("at", "", "check the state at this date (YYYY-MM-DD or RFC 3339) instead of now")
 	showKey := fl.Bool("show-key", false, "print the embedded Obsydia public key and its fingerprints, then exit")
 	fl.Usage = func() {
@@ -43,14 +42,14 @@ func run(args []string) int {
 		return exitUsage
 	}
 	if *showKey {
-		fmt.Print(string(obsydiaPublicKey))
 		pub, err := licensing.ParsePublicKey(obsydiaPublicKey)
 		if err != nil {
 			fmt.Println("ERROR:", err)
 			return exitUsage
 		}
+		fmt.Print(string(obsydiaPublicKey))
+		fmt.Println("kid:        ", pub.KID())
 		fmt.Println("pem sha256: ", sha256Hex(obsydiaPublicKey))
-		fmt.Println("spki sha256:", spkiFingerprint(pub))
 		return exitActive
 	}
 	if fl.NArg() != 1 {
@@ -107,24 +106,28 @@ func run(args []string) int {
 	fmt.Printf("issued:      %s\n", day(l.IssuedAt))
 	fmt.Printf("expires:     %s (%d days left)\n", day(l.ExpiresAt), l.DaysLeft(now))
 	fmt.Printf("grace until: %s (%d days)\n", day(l.GraceEndsAt()), l.GraceDays())
-	fmt.Printf("format:      v%d\n", l.FormatVersion())
+	fmt.Printf("format:      %s\n", sl.File.Format)
 	fmt.Printf("modules:     %s\n", strings.Join(l.Modules(), ", "))
 	if v := l.EULA(); v != "" {
 		fmt.Printf("eula:        %s\n", v)
 	}
-	if l.FormatVersion() >= licensing.FormatV2 {
-		fmt.Printf("channel:     %s\n", l.Channel())
-		fmt.Printf("telemetry:   %s\n", l.Telemetry())
-		fmt.Printf("offline:     %t\n", l.Offline())
-	}
-	fmt.Printf("key:         %s (spki sha256 %s)\n", keySource, spkiFingerprint(pub))
+	fmt.Printf("channel:     %s\n", l.Channel())
+	fmt.Printf("telemetry:   %s\n", l.Telemetry())
+	fmt.Printf("offline:     %t\n", l.Offline())
+	fmt.Printf("algorithm:   %s\n", sl.File.Alg)
+	fmt.Printf("signed by:   kid %s\n", sl.File.KID)
+	fmt.Printf("key:         %s (kid %s)\n", keySource, pub.KID())
 
-	if err := licensing.VerifySignature(pub, sl); err != nil {
-		fmt.Println("signature:  ", err)
+	if err := licensing.VerifySignature(licensing.Keyring{pub}, sl); err != nil {
+		if errors.Is(err, licensing.ErrUnknownKey) {
+			fmt.Printf("signatures:  licence names key %s, not the key checked against\n", sl.File.KID)
+		} else {
+			fmt.Println("signatures: ", err)
+		}
 		fmt.Println("LICENSE INVALID")
 		return exitInvalid
 	}
-	fmt.Println("signature:   valid")
+	fmt.Println("signatures:  ECDSA P-384 and ML-DSA-65 both valid")
 
 	switch st := l.StateAt(now); st {
 	case licensing.StateActive:
@@ -153,12 +156,4 @@ func day(unix int64) string {
 func sha256Hex(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
-}
-
-func spkiFingerprint(pub *ecdsa.PublicKey) string {
-	der, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return "unknown"
-	}
-	return sha256Hex(der)
 }

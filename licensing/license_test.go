@@ -2,117 +2,234 @@ package licensing
 
 import (
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
-func mustKey(t *testing.T) (*ecdsa.PrivateKey, []byte) {
+func mustKey(t *testing.T) *PrivateKey {
 	t.Helper()
 	k, err := GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := MarshalPublicKey(&k.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k, pub
+	return k
 }
 
-func TestV2LicenceVerifiesWithLegacyCode(t *testing.T) {
-	key, _ := mustKey(t)
-	feats, err := BuildFeatures("pro", Options{Modules: []string{"federation"}, GraceDays: 30, EULA: "1.0", Channel: "lts", Telemetry: "off"})
+func issue(t *testing.T, k *PrivateKey, exp time.Time) *SignedLicense {
+	t.Helper()
+	feats, err := BuildFeatures("pro", Options{Modules: []string{"federation"}, GraceDays: 30})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sl, err := Issue(key, License{TenantID: "acme", Tier: "pro", NodeCount: 6, ExpiresAt: time.Now().Add(time.Hour).Unix(), Features: feats, Mode: ModeSelfhosted}, time.Now())
+	sl, err := Issue(k, License{TenantID: "acme", Tier: "pro", NodeCount: 6, ExpiresAt: exp.Unix(), Features: feats, Mode: ModeSelfhosted}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, _ := json.MarshalIndent(sl, "", "  ")
-	var old legacySignedLicense
-	if err := json.Unmarshal(file, &old); err != nil {
-		t.Fatal(err)
-	}
-	if err := legacyVerify(&key.PublicKey, &old); err != nil {
-		t.Fatalf("a v2 licence must verify in binaries built before v2: %v", err)
-	}
-	for _, m := range []string{"pii", "file_storage", "federation"} {
-		found := false
-		for _, f := range old.Features {
-			found = found || f == m
-		}
-		if !found {
-			t.Errorf("legacy reader does not see module %s", m)
-		}
-	}
+	return sl
 }
 
-func TestLegacyLicenceVerifiesWithPackage(t *testing.T) {
-	key, _ := mustKey(t)
-	old, err := legacyIssue(key, legacyLicense{TenantID: "acme", Tier: "enterprise", NodeCount: 10, ExpiresAt: time.Now().Add(time.Hour).Unix(), Features: FeaturesForTier("enterprise"), Mode: "selfhosted"})
+func fileBytes(t *testing.T, f File) []byte {
+	t.Helper()
+	b, err := json.Marshal(f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, _ := json.MarshalIndent(old, "", "  ")
-	pub := &key.PublicKey
-	sl, st, err := Load(pub, file, time.Now())
+	return b
+}
+
+func TestRoundTrip(t *testing.T) {
+	k := mustKey(t)
+	sl := issue(t, k, time.Now().Add(time.Hour))
+	data, err := sl.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, st, err := Load(Keyring{k.Public()}, data, time.Now())
 	if err != nil || st != StateActive {
-		t.Fatalf("legacy licence: %v %v", st, err)
+		t.Fatalf("load: %v %v", st, err)
 	}
-	if sl.FormatVersion() != FormatV1 || sl.GraceDays() != 14 || sl.Channel() != "stable" || sl.Telemetry() != "basic" || sl.Offline() || sl.EULA() != "" {
-		t.Fatalf("v1 defaults: %+v", sl)
+	if got.TenantID != "acme" || got.NodeCount != 6 || got.FormatVersion() != FormatV3 || got.GraceDays() != 30 || !got.HasModule("federation") {
+		t.Fatalf("fields: %+v", got.License)
 	}
-	// Nil features and empty mode survive a round trip byte for byte.
-	old2, _ := legacyIssue(key, legacyLicense{TenantID: "x", Tier: "pro", NodeCount: 1, ExpiresAt: time.Now().Add(time.Hour).Unix()})
-	f2, _ := json.Marshal(old2)
-	if _, _, err := Load(pub, f2, time.Now()); err != nil {
-		t.Fatalf("nil features / empty mode: %v", err)
+	if got.Digest() != sl.Digest() || len(sl.Digest()) != 64 {
+		t.Fatal("digest")
+	}
+	t.Logf("licence file %d bytes", len(data))
+}
+
+func TestTampering(t *testing.T) {
+	k := mustKey(t)
+	other := mustKey(t)
+	kr := Keyring{k.Public(), other.Public()}
+	good := issue(t, k, time.Now().Add(time.Hour)).File
+	foreign := issue(t, other, time.Now().Add(time.Hour)).File
+
+	cases := map[string]func(f *File){
+		"payload byte": func(f *File) {
+			f.Payload = []byte(strings.Replace(string(f.Payload), `"node_count":6`, `"node_count":9`, 1))
+		},
+		"ec from other key": func(f *File) { f.SigEC = foreign.SigEC },
+		"pq from other key": func(f *File) { f.SigPQ = foreign.SigPQ },
+		"kid of other key":  func(f *File) { f.KID = foreign.KID },
+		"ec flipped":        func(f *File) { f.SigEC = append([]byte{}, f.SigEC...); f.SigEC[len(f.SigEC)-1] ^= 1 },
+		"pq flipped":        func(f *File) { f.SigPQ = append([]byte{}, f.SigPQ...); f.SigPQ[10] ^= 1 },
+		"ec missing":        func(f *File) { f.SigEC = nil },
+		"pq missing":        func(f *File) { f.SigPQ = nil },
+	}
+	for name, mutate := range cases {
+		f := good
+		mutate(&f)
+		if _, st, err := LoadFile(kr, f, time.Now()); err == nil || st != StateInvalid {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	f := good
+	f.Alg = "ecdsa-p256-sha256"
+	if _, _, err := LoadFile(kr, f, time.Now()); !errors.Is(err, ErrUnsupportedAlg) {
+		t.Errorf("alg swap: %v", err)
+	}
+	if _, _, err := LoadFile(Keyring{other.Public()}, good, time.Now()); !errors.Is(err, ErrUnknownKey) {
+		t.Errorf("unknown key: %v", err)
+	}
+	f = good
+	f.Payload = []byte(strings.Replace(string(f.Payload), `{`, `{"extra":1,`, 1))
+	if _, _, err := LoadFile(kr, f, time.Now()); !errors.Is(err, ErrMalformed) {
+		t.Errorf("unknown payload field: %v", err)
 	}
 }
 
-// TestGoldenFromProductionCLI verifies licences made by the licence CLI that
-// was in production before this package (testdata written at repository
-// creation with a throwaway key).
-func TestGoldenFromProductionCLI(t *testing.T) {
+func TestDomainSeparation(t *testing.T) {
+	k := mustKey(t)
+	f := issue(t, k, time.Now().Add(time.Hour)).File
+	if k.Public().verify(domainToken, f.Payload, f.SigEC, f.SigPQ) == nil {
+		t.Fatal("a licence signature verified as a token signature")
+	}
+}
+
+func TestExpiredStaysReadable(t *testing.T) {
+	k := mustKey(t)
+	data, _ := issue(t, k, time.Now().Add(-100*24*time.Hour)).Bytes()
+	_, st, err := Load(Keyring{k.Public()}, data, time.Now())
+	if err != nil || st != StateExpired || !st.AllowRead() || st.AllowWrite() {
+		t.Fatalf("expired licence: %v %v", st, err)
+	}
+}
+
+func TestLegacyRejected(t *testing.T) {
+	old, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	v2, err := legacyIssue(old, legacyLicense{TenantID: "acme", Tier: "pro", NodeCount: 6, ExpiresAt: time.Now().Add(time.Hour).Unix(), Features: FeaturesForTier("pro")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(v2)
+	k := mustKey(t)
+	if _, st, err := Load(Keyring{k.Public()}, data, time.Now()); !errors.Is(err, ErrLegacyFormat) || st != StateInvalid {
+		t.Fatalf("v2 licence: %v %v", st, err)
+	}
 	files, _ := filepath.Glob("testdata/golden-*.json")
-	if len(files) == 0 {
-		t.Skip("no golden licences in testdata")
-	}
-	pubPEM, err := os.ReadFile("testdata/golden.pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := ParsePublicKey(pubPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, f := range files {
-		data, _ := os.ReadFile(f)
-		sl, err := Parse(data)
-		if err != nil {
-			t.Fatalf("%s: %v", f, err)
-		}
-		if err := VerifySignature(pub, sl); err != nil {
+		b, _ := os.ReadFile(f)
+		if _, err := Parse(b); !errors.Is(err, ErrLegacyFormat) {
 			t.Errorf("%s: %v", f, err)
 		}
-		var old legacySignedLicense
-		json.Unmarshal(data, &old)
-		if !reflect.DeepEqual(old.Features, sl.Features) || old.TenantID != sl.TenantID || old.ExpiresAt != sl.ExpiresAt {
-			t.Errorf("%s: package and legacy readers disagree", f)
-		}
-		tampered := *sl
-		tampered.NodeCount++
-		if VerifySignature(pub, &tampered) == nil {
-			t.Errorf("%s: tampered licence verified", f)
+	}
+	for _, bad := range []string{`{`, `{}`, `{"format":"obsydia-licence-v4"}`, `{"format":"obsydia-licence-v3","alg":"` + AlgHybrid + `"}`} {
+		if _, st, err := Load(Keyring{k.Public()}, []byte(bad), time.Now()); err == nil || st != StateInvalid {
+			t.Errorf("%s accepted", bad)
 		}
 	}
-	t.Logf("%d golden licence(s) verified", len(files))
+}
+
+func TestKeyFiles(t *testing.T) {
+	k := mustKey(t)
+	priv, err := MarshalPrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := MarshalPublicKey(k.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := ParsePrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := ParsePublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k2.Public().KID() != k.Public().KID() || p2.KID() != k.Public().KID() || len(p2.KID()) != 16 {
+		t.Fatal("kid changed across marshal")
+	}
+	data, _ := issue(t, k2, time.Now().Add(time.Hour)).Bytes()
+	if _, _, err := Load(Keyring{p2}, data, time.Now()); err != nil {
+		t.Fatalf("reloaded keys: %v", err)
+	}
+	p256, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(&p256.PublicKey)
+	oldPub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	if _, err := ParsePublicKey(oldPub); err == nil {
+		t.Fatal("P-256 public key accepted")
+	}
+	blocks := strings.SplitAfter(string(pub), "-----END PUBLIC KEY-----\n")
+	if _, err := ParsePublicKey([]byte(blocks[0] + blocks[0])); err == nil {
+		t.Fatal("duplicate block accepted")
+	}
+}
+
+func TestToken(t *testing.T) {
+	k := mustKey(t)
+	other := mustKey(t)
+	kr := Keyring{k.Public()}
+	now := time.Now()
+	tok, err := IssueToken(k, TokenClaims{TenantID: "acme", Tier: "pro", NodeCount: 6}, now, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("token %d bytes", len(tok))
+	if len(tok) > 6000 {
+		t.Fatalf("token too long for an HTTP header: %d", len(tok))
+	}
+	c, err := VerifyToken(kr, tok, now)
+	if err != nil || c.TenantID != "acme" || c.NodeCount != 6 || c.JTI == "" || c.ExpiresAt-c.IssuedAt != 86400 {
+		t.Fatalf("verify: %+v %v", c, err)
+	}
+	if _, err := VerifyToken(kr, tok, now.Add(25*time.Hour)); !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("expiry: %v", err)
+	}
+	parts := strings.Split(tok, ".")
+	forged := strings.Replace(string(mustDecode(t, parts[2])), `"tier":"pro"`, `"tier":"enterprise"`, 1)
+	parts[2] = b64.EncodeToString([]byte(forged))
+	if _, err := VerifyToken(kr, strings.Join(parts, "."), now); err == nil {
+		t.Fatal("forged claims accepted")
+	}
+	otherTok, _ := IssueToken(other, TokenClaims{TenantID: "acme", Tier: "pro"}, now, time.Hour)
+	if _, err := VerifyToken(kr, otherTok, now); err == nil {
+		t.Fatal("token of an untrusted key accepted")
+	}
+	for _, bad := range []string{"", "a.b.c", "v3.a.b.c.d", strings.Replace(tok, "v3.", "v2.", 1)} {
+		if _, err := VerifyToken(kr, bad, now); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func mustDecode(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := b64.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func TestEntries(t *testing.T) {
@@ -120,19 +237,19 @@ func TestEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "pii,keys,bridge,audit,export,monitoring,file_storage,federation,memory,lv:2,grace:30,eula:1.2,channel:lts,telemetry:off"
+	want := "pii,keys,bridge,audit,export,monitoring,file_storage,federation,memory,lv:3,grace:30,eula:1.2,channel:lts,telemetry:off"
 	if strings.Join(f, ",") != want {
 		t.Fatalf("features:\n got %s\nwant %s", strings.Join(f, ","), want)
 	}
 	l := License{Features: f}
-	if l.FormatVersion() != 2 || l.GraceDays() != 30 || l.EULA() != "1.2" || l.Channel() != "lts" || l.Telemetry() != "off" || l.Offline() {
+	if l.FormatVersion() != 3 || l.GraceDays() != 30 || l.EULA() != "1.2" || l.Channel() != "lts" || l.Telemetry() != "off" || l.Offline() {
 		t.Fatalf("accessors: %+v", l)
 	}
 	if !l.HasModule("memory") || l.HasModule("lv") || l.HasModule("grace:30") {
 		t.Fatal("modules")
 	}
 	d, _ := BuildFeatures("community", Options{})
-	if strings.Join(d, ",") != "pii,keys,bridge,audit,export,lv:2" {
+	if strings.Join(d, ",") != "pii,keys,bridge,audit,export,lv:3" {
 		t.Fatalf("defaults add only the format marker: %v", d)
 	}
 	off, _ := BuildFeatures("starter", Options{Offline: true})
@@ -182,25 +299,7 @@ func TestStates(t *testing.T) {
 		t.Fatal("grace:0 means no grace")
 	}
 	if l.DaysLeft(exp.Add(-36*time.Hour)) != 1 || l.DaysLeft(exp.Add(36*time.Hour)) != -2 {
-		t.Fatalf("days left: %d %d", l.DaysLeft(exp.Add(-36*time.Hour)), l.DaysLeft(exp.Add(36*time.Hour)))
-	}
-}
-
-func TestInvalid(t *testing.T) {
-	key, _ := mustKey(t)
-	other, _ := mustKey(t)
-	sl, _ := Issue(key, License{TenantID: "a", Tier: "pro", NodeCount: 1, ExpiresAt: time.Now().Add(-100 * 24 * time.Hour).Unix()}, time.Now())
-	data, _ := json.Marshal(sl)
-	if _, st, err := Load(&other.PublicKey, data, time.Now()); err == nil || st != StateInvalid {
-		t.Fatal("wrong key must be invalid")
-	}
-	if _, st, err := Load(&key.PublicKey, data, time.Now()); err != nil || st != StateExpired || !st.AllowRead() {
-		t.Fatalf("expired licence with a good signature is readable: %v %v", st, err)
-	}
-	for _, bad := range []string{`{`, `{"tenant_id":"a"}`, `{"tenant_id":"a","tier":"pro","expires_at":1,"signature":"AAAA"}`} {
-		if _, st, err := Load(&key.PublicKey, []byte(bad), time.Now()); err == nil || st != StateInvalid {
-			t.Errorf("%s accepted", bad)
-		}
+		t.Fatal("days left")
 	}
 	if err := (License{Tier: "professional", NodeCount: 3}).ValidateForDeployment(3, "pro"); err != nil {
 		t.Fatal(err)
